@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RTSP to WebRTC</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: system-ui, sans-serif; background: #111; color: #eee; display: flex; flex-direction: column; align-items: center; padding: 20px; min-height: 100vh; }
+h1 { margin-bottom: 20px; font-size: 1.4em; }
+.controls { display: flex; gap: 10px; align-items: center; margin-bottom: 16px; }
+select, button { padding: 8px 16px; border-radius: 6px; border: 1px solid #444; background: #222; color: #eee; font-size: 14px; cursor: pointer; }
+button:hover { background: #333; }
+button:disabled { opacity: 0.4; cursor: default; }
+#startBtn { border-color: #4a9; color: #4a9; }
+#stopBtn { border-color: #e55; color: #e55; }
+#status { font-size: 13px; color: #888; margin-bottom: 10px; }
+video { width: 100%; max-width: 960px; background: #000; border-radius: 8px; }
+</style>
+</head>
+<body>
+<h1>RTSP to WebRTC</h1>
+<div class="controls">
+  <select id="streamSelect"><option value="">Loading...</option></select>
+  <button id="startBtn" disabled>Start</button>
+  <button id="stopBtn" disabled>Stop</button>
+</div>
+<div id="status"></div>
+<video id="video" autoplay playsinline muted controls></video>
+
+<script>
+const streamSelect = document.getElementById('streamSelect');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const video = document.getElementById('video');
+const status = document.getElementById('status');
+let pc = null;
+let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+function setStatus(msg) { status.textContent = msg; }
+
+async function loadIceServers() {
+  try {
+    const res = await fetch('/api/ice-servers');
+    const servers = await res.json();
+    if (servers.length) iceServers = servers;
+  } catch (e) {}
+}
+
+async function loadStreams() {
+  try {
+    const res = await fetch('/api/streams');
+    const streams = await res.json();
+    streamSelect.innerHTML = '';
+    streams.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = s.name;
+      streamSelect.appendChild(opt);
+    });
+    startBtn.disabled = streams.length === 0;
+  } catch (e) {
+    setStatus('Failed to load streams');
+  }
+}
+
+async function start() {
+  const streamId = streamSelect.value;
+  if (!streamId) return;
+  startBtn.disabled = true;
+  setStatus('Connecting...');
+
+  pc = new RTCPeerConnection({ iceServers });
+
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+
+  pc.ontrack = (ev) => {
+    if (ev.track.kind === 'video') {
+      video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    setStatus('State: ' + pc.connectionState);
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      stop();
+    }
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  // Wait for ICE gathering
+  await new Promise(resolve => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === 'complete') resolve();
+    };
+  });
+
+  try {
+    const res = await fetch('/api/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type, stream_id: streamId }),
+    });
+    const answer = await res.json();
+    if (answer.error) { setStatus('Error: ' + answer.error); stop(); return; }
+    await pc.setRemoteDescription(new RTCSessionDescription(answer));
+    stopBtn.disabled = false;
+    setStatus('Connected');
+  } catch (e) {
+    setStatus('Connection failed: ' + e.message);
+    stop();
+  }
+}
+
+function stop() {
+  if (pc) { pc.close(); pc = null; }
+  video.srcObject = null;
+  stopBtn.disabled = true;
+  startBtn.disabled = false;
+  setStatus('Stopped');
+}
+
+startBtn.onclick = start;
+stopBtn.onclick = stop;
+loadIceServers().then(loadStreams);
+</script>
+</body>
+</html>
